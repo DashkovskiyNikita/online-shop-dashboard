@@ -1,15 +1,17 @@
 from datetime import datetime, timedelta
 from contextlib import asynccontextmanager
+from typing import Optional
 from fastapi import FastAPI, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
-
-from database import init_db, close_db, get_conn
+from database import init_db, close_db, get_session
 from queries import (
-    KPI_QUERY, KPI_PREV_QUERY, DYNAMICS_QUERY,
-    TOP_PRODUCTS_QUERY, CATEGORIES_QUERY,
-    STATUSES_QUERY, GEO_QUERY,
-    CITIES_LIST_QUERY, STATUSES_LIST_QUERY,
+    get_kpi, get_dynamics, get_top_products,
+    get_categories, get_statuses, get_geo,
+    get_cities_list, get_statuses_list,
+    get_cohort_analysis, get_cohort_matrix,
+    get_ltv_by_cohort, get_moving_average,
+    get_yoy_mom_dod, get_weekdays_analysis,
+    get_categories_dynamics, get_customers_by_registration,
 )
 
 
@@ -31,34 +33,29 @@ app.add_middleware(
 
 
 def parse_period(days: int):
-    """Возвращает (date_from, date_to) для периода в днях."""
     date_to = datetime.now()
     date_from = date_to - timedelta(days=days)
     return date_from, date_to
 
 
 def calc_delta(current: float, previous: float) -> float:
-    """Процент изменения между периодами."""
     if previous == 0:
         return 100.0 if current > 0 else 0.0
     return round((current - previous) / previous * 100, 1)
 
 
-@app.get("/api/dashboard")
-async def get_dashboard(
-    period: int = Query(30, ge=1, le=365, description="Период в днях"),
-    status_id: int | None = Query(None, description="ID статуса заказа"),
-    city: str | None = Query(None, description="Город"),
+@app.get("/api/kpi")
+async def api_kpi(
+    period: int = Query(30, ge=1, le=3650),
+    status_id: Optional[int] = None,
+    city: Optional[str] = None,
 ):
-    """Главный эндпоинт — возвращает данные для всех виджетов."""
     date_from, date_to = parse_period(period)
     prev_from = date_from - timedelta(days=period)
-
-    async with get_conn() as conn:
-        kpi = await conn.fetchrow(KPI_QUERY, date_from, date_to)
-        kpi_prev = await conn.fetchrow(KPI_PREV_QUERY, prev_from, date_from)
-
-        kpi_data = {
+    async with get_session() as session:
+        kpi = await get_kpi(session, date_from, date_to, status_id, city)
+        kpi_prev = await get_kpi(session, prev_from, date_from, status_id, city)
+        return {
             "revenue": float(kpi["revenue"]),
             "orders": int(kpi["orders"]),
             "aov": float(kpi["aov"]),
@@ -69,43 +66,180 @@ async def get_dashboard(
             "customersDelta": calc_delta(int(kpi["customers"]), int(kpi_prev["customers"])),
         }
 
-        dynamics_rows = await conn.fetch(DYNAMICS_QUERY, date_from, date_to)
-        dynamics = {
-            "days": [r["day"].strftime("%d.%m") for r in dynamics_rows],
-            "revenue": [float(r["revenue"]) for r in dynamics_rows],
-            "orders": [int(r["orders"]) for r in dynamics_rows],
+
+@app.get("/api/dynamics")
+async def api_dynamics(
+    period: int = Query(30, ge=1, le=3650),
+    group_by: str = Query("day", pattern="^(day|week|month)$"),
+    status_id: Optional[int] = None,
+    city: Optional[str] = None,
+):
+    date_from, date_to = parse_period(period)
+    async with get_session() as session:
+        rows = await get_dynamics(session, date_from, date_to, status_id, city, group_by)
+        return {
+            "periods": [
+                r["period"].strftime("%d.%m.%Y") if hasattr(r["period"], "strftime") else str(r["period"])
+                for r in rows
+            ],
+            "revenue": [float(r["revenue"]) for r in rows],
+            "orders": [int(r["orders"]) for r in rows],
         }
 
-        top_rows = await conn.fetch(TOP_PRODUCTS_QUERY, date_from, date_to)
-        top_products = [{"name": r["name"], "value": float(r["revenue"])} for r in top_rows]
 
-        cat_rows = await conn.fetch(CATEGORIES_QUERY, date_from, date_to)
-        categories = [{"name": r["name"], "value": float(r["revenue"])} for r in cat_rows]
+@app.get("/api/top-products")
+async def api_top_products(
+    period: int = Query(30, ge=1, le=3650),
+    limit: int = Query(10, ge=1, le=50),
+    status_id: Optional[int] = None,
+    city: Optional[str] = None,
+):
+    date_from, date_to = parse_period(period)
+    async with get_session() as session:
+        rows = await get_top_products(session, date_from, date_to, status_id, city, limit)
+        return [{"name": r["name"], "revenue": float(r["revenue"])} for r in rows]
 
-        st_rows = await conn.fetch(STATUSES_QUERY, date_from, date_to)
-        statuses = [{"name": r["name"], "value": int(r["cnt"])} for r in st_rows]
 
-        geo_rows = await conn.fetch(GEO_QUERY, date_from, date_to)
-        geo = [{"city": r["city"], "orders": int(r["orders"])} for r in geo_rows]
+@app.get("/api/categories")
+async def api_categories(
+    period: int = Query(30, ge=1, le=3650),
+    status_id: Optional[int] = None,
+    city: Optional[str] = None,
+):
+    date_from, date_to = parse_period(period)
+    async with get_session() as session:
+        rows = await get_categories(session, date_from, date_to, status_id, city)
+        return [{"name": r["name"], "revenue": float(r["revenue"])} for r in rows]
 
-    return {
-        "kpi": kpi_data,
-        "dynamics": dynamics,
-        "topProducts": top_products,
-        "categories": categories,
-        "statuses": statuses,
-        "geo": geo,
-    }
+
+@app.get("/api/statuses")
+async def api_statuses(
+    period: int = Query(30, ge=1, le=3650),
+    city: Optional[str] = None,
+):
+    date_from, date_to = parse_period(period)
+    async with get_session() as session:
+        rows = await get_statuses(session, date_from, date_to, city)
+        return [{"name": r["name"], "count": int(r["cnt"])} for r in rows]
+
+
+@app.get("/api/geo")
+async def api_geo(
+    period: int = Query(30, ge=1, le=3650),
+    limit: int = Query(10, ge=1, le=50),
+    status_id: Optional[int] = None,
+):
+    date_from, date_to = parse_period(period)
+    async with get_session() as session:
+        rows = await get_geo(session, date_from, date_to, status_id, limit)
+        return [{"city": r["city"], "orders": int(r["orders"]), "revenue": float(r["revenue"])} for r in rows]
+
+
+@app.get("/api/cohort")
+async def api_cohort(period: int = Query(365, ge=30, le=3650)):
+    date_from, date_to = parse_period(period)
+    async with get_session() as session:
+        rows = await get_cohort_analysis(session, date_from, date_to)
+        return [dict(r) for r in rows]
+
+
+@app.get("/api/cohort-matrix")
+async def api_cohort_matrix(period: int = Query(365, ge=30, le=3650)):
+    date_from, date_to = parse_period(period)
+    async with get_session() as session:
+        rows = await get_cohort_matrix(session, date_from, date_to)
+        return [dict(r) for r in rows]
+
+
+@app.get("/api/ltv")
+async def api_ltv(period: int = Query(365, ge=30, le=3650)):
+    date_from, date_to = parse_period(period)
+    async with get_session() as session:
+        rows = await get_ltv_by_cohort(session, date_from, date_to)
+        return [dict(r) for r in rows]
+
+
+@app.get("/api/moving-average")
+async def api_moving_average(
+    period: int = Query(90, ge=7, le=3650),
+    window: int = Query(7, ge=3, le=90),
+    status_id: Optional[int] = None,
+):
+    date_from, date_to = parse_period(period)
+    async with get_session() as session:
+        rows = await get_moving_average(session, date_from, date_to, window, status_id)
+        return {
+            "days": [r["day"].strftime("%d.%m.%Y") for r in rows],
+            "revenue": [float(r["revenue"]) for r in rows],
+            f"ma_{window}": [float(r[f"ma_{window}"]) if r[f"ma_{window}"] is not None else None for r in rows],
+        }
+
+
+@app.get("/api/yoy-mom-dod")
+async def api_yoy_mom_dod(
+    period: int = Query(365, ge=30, le=3650),
+    group_by: str = Query("month", pattern="^(day|week|month)$"),
+):
+    date_from, date_to = parse_period(period)
+    async with get_session() as session:
+        rows = await get_yoy_mom_dod(session, date_from, date_to, group_by)
+        result = []
+        for r in rows:
+            period_str = r["period"].strftime("%d.%m.%Y") if hasattr(r["period"], "strftime") else str(r["period"])
+            prev_rev = float(r["prev_revenue"]) if r["prev_revenue"] is not None else None
+            prev_ord = int(r["prev_orders"]) if r["prev_orders"] is not None else None
+            rev = float(r["revenue"])
+            orders = int(r["orders"])
+            rev_delta = calc_delta(rev, prev_rev) if prev_rev is not None else None
+            ord_delta = calc_delta(orders, prev_ord) if prev_ord is not None else None
+            result.append({
+                "period": period_str,
+                "revenue": rev,
+                "orders": orders,
+                "prev_revenue": prev_rev,
+                "prev_orders": prev_ord,
+                "revenue_delta": rev_delta,
+                "orders_delta": ord_delta,
+            })
+        return result
+
+
+@app.get("/api/weekdays")
+async def api_weekdays(
+    period: int = Query(365, ge=7, le=3650),
+    status_id: Optional[int] = None,
+):
+    date_from, date_to = parse_period(period)
+    async with get_session() as session:
+        rows = await get_weekdays_analysis(session, date_from, date_to, status_id)
+        return [dict(r) for r in rows]
+
+
+@app.get("/api/categories-dynamics")
+async def api_categories_dynamics(
+    period: int = Query(365, ge=30, le=3650),
+    status_id: Optional[int] = None,
+):
+    date_from, date_to = parse_period(period)
+    async with get_session() as session:
+        rows = await get_categories_dynamics(session, date_from, date_to, status_id)
+        return [dict(r) for r in rows]
+
+
+@app.get("/api/customers-registration")
+async def api_customers_registration(period: int = Query(365, ge=30, le=3650)):
+    date_from, date_to = parse_period(period)
+    async with get_session() as session:
+        rows = await get_customers_by_registration(session, date_from, date_to)
+        return [dict(r) for r in rows]
 
 
 @app.get("/api/filters")
-async def get_filters():
-    """Списки для фильтров в UI."""
-    async with get_conn() as conn:
-        cities = [r["city"] for r in await conn.fetch(CITIES_LIST_QUERY)]
-        statuses = [{"id": r["status_id"], "name": r["name"]}
-                    for r in await conn.fetch(STATUSES_LIST_QUERY)]
-    return {"cities": cities, "statuses": statuses}
+async def api_filters():
+    async with get_session() as session:
+        cities = await get_cities_list(session)
+        statuses = await get_statuses_list(session)
+        return {"cities": cities, "statuses": statuses}
 
 
 @app.get("/health")
